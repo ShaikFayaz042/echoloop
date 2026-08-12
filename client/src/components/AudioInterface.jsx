@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useAudioPlayback } from '../hooks/useAudioPlayback';
-import { useContinuousAudio } from '../hooks/useContinuousAudio'; 
 
 // Custom Scrollbar Styling for Glassmorphism
 const ScrollbarStyles = () => (
@@ -15,14 +14,21 @@ const ScrollbarStyles = () => (
   </style>
 );
 
+const getSpeechRecognition = () => {
+  if (typeof window === 'undefined') return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+};
+
+// Cleaned up utterance validator
 const isValidUtterance = (text) => {
-  const cleanText = text.toLowerCase().replace(/[.,!?]/g, '').trim();
+  let cleanText = text.toLowerCase().replace(/[.,!?]/g, '').trim();
+  if (!cleanText) return false;
+
   const fillers = ['um', 'umm', 'uh', 'uhh', 'ah', 'ahh', 'like', 'so', 'aaa'];
-  
   const words = cleanText.split(' ');
   const isOnlyFillers = words.every(word => fillers.includes(word));
   
-  if (isOnlyFillers || cleanText.length < 3) {
+  if (isOnlyFillers || cleanText.length < 1) {
     return false;
   }
   return true;
@@ -33,33 +39,34 @@ export default function AudioInterface() {
   const [agentState, setAgentState] = useState('disconnected');
   const [userSpeaking, setUserSpeaking] = useState(false);
   const [messages, setMessages] = useState([]);
-  const [statusText, setStatusText] = useState('Loading Model...');
+  const [statusText, setStatusText] = useState('Ready');
   const [liveTranscript, setLiveTranscript] = useState('');
 
+  const recognitionRef = useRef(null);
   const isConnectedRef = useRef(false);
   const chatEndRef = useRef(null);
-  const turnPauseTimerRef = useRef(null);
-  const fallbackUnlockTimerRef = useRef(null); 
-  const aiMessageTextRef = useRef(''); 
-  const turnMetricsRef = useRef({ tSpeechEnd: 0, tSent: 0 });
-  const isFirstChunkRef = useRef(true);
   
+  // Timers & Metrics
+  const turnPauseTimerRef = useRef(null);
+  const fallbackUnlockTimerRef = useRef(null);
+  const idleTimerRef = useRef(null);
+  const turnMetricsRef = useRef({ tSpeechEnd: 0, tSent: 0 });
+  
+  // State Refs for synchronous callbacks
+  const aiMessageTextRef = useRef(''); 
+  const isFirstChunkRef = useRef(true);
   const isAiSpeakingRef = useRef(false);
   const isProcessingTurnRef = useRef(false); 
-
-  const workerRef = useRef(null);
+  
+  // Buffer for seamless text across browser cut-offs
+  const accumulatedTranscriptRef = useRef('');
 
   const { playPCMChunk, stopPlayback, initAudioContext, getAudioClock } = useAudioPlayback();
 
-  const clearTurnPauseTimer = useCallback(() => {
-    if (turnPauseTimerRef.current) {
-      window.clearTimeout(turnPauseTimerRef.current);
-      turnPauseTimerRef.current = null;
-    }
-    if (fallbackUnlockTimerRef.current) {
-      window.clearTimeout(fallbackUnlockTimerRef.current);
-      fallbackUnlockTimerRef.current = null;
-    }
+  const clearTimers = useCallback(() => {
+    if (turnPauseTimerRef.current) clearTimeout(turnPauseTimerRef.current);
+    if (fallbackUnlockTimerRef.current) clearTimeout(fallbackUnlockTimerRef.current);
+    if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
   }, []);
 
   const handleTextChunk = useCallback((chunkText) => {
@@ -73,29 +80,20 @@ export default function AudioInterface() {
     });
   }, []);
 
-  const handleSpeechStart = useCallback(() => {
-    setUserSpeaking(true);
-    setAgentState('listening');
-    setStatusText('Hearing you...');
-  }, []);
-
-  const { micState, startVAD, stopVAD } = useContinuousAudio(workerRef, handleSpeechStart);
-
   const handleAudioChunk = useCallback((chunk) => {
     if (isFirstChunkRef.current) {
-      const tFirstAudio = performance.now();
-      const roundtripTime = (tFirstAudio - turnMetricsRef.current.tSent).toFixed(2);
-      console.log(`[Telemetry] [Frontend] First audio chunk received! Network roundtrip: ${roundtripTime}ms`);
+      console.log(`[Telemetry] [Frontend] First audio chunk received!`);
       isFirstChunkRef.current = false;
     }
 
-    if (fallbackUnlockTimerRef.current) {
-      window.clearTimeout(fallbackUnlockTimerRef.current);
-      fallbackUnlockTimerRef.current = null;
-    }
+    if (fallbackUnlockTimerRef.current) clearTimeout(fallbackUnlockTimerRef.current);
 
     isAiSpeakingRef.current = true;
-    stopVAD(); // AI bolte waqt mic band rakhein taaki echo na ho
+    
+    // Shut off mic while AI speaks to prevent echo
+    if (recognitionRef.current) {
+      try { recognitionRef.current.stop(); } catch (err) {}
+    }
 
     setAgentState('speaking');
     setUserSpeaking(false);
@@ -106,7 +104,7 @@ export default function AudioInterface() {
     const { currentTime, expectedEndTime } = getAudioClock();
     const timeUntilEndMs = Math.max(0, (expectedEndTime - currentTime) * 1000);
 
-    if (turnPauseTimerRef.current) window.clearTimeout(turnPauseTimerRef.current);
+    if (turnPauseTimerRef.current) clearTimeout(turnPauseTimerRef.current);
     
     turnPauseTimerRef.current = window.setTimeout(() => {
       isAiSpeakingRef.current = false;
@@ -117,29 +115,32 @@ export default function AudioInterface() {
         setAgentState('listening');
         setStatusText('Listening');
         setUserSpeaking(false);
-        startVAD(); // AI bol chuka, ab dubara sunna shuru karein
+        try { recognitionRef.current?.start(); } catch (err) {}
       }
     }, timeUntilEndMs + 300); 
-  }, [playPCMChunk, getAudioClock, stopVAD, startVAD]);
+  }, [playPCMChunk, getAudioClock]);
 
   const { sendTextMessage, sendAbortSignal } = useWebSocket('ws://localhost:5000', handleAudioChunk, handleTextChunk);
 
   const sendToBackend = useCallback((text) => {
     const textToSend = text.trim();
-    if (!textToSend) return; 
+    if (!textToSend || isProcessingTurnRef.current) return; 
     
-    if (isProcessingTurnRef.current) return; 
+    console.log(`\n🚀 [Client] TRIGGERING BACKEND API CALL WITH TEXT: "${textToSend}"`);
+
     isProcessingTurnRef.current = true; 
 
-    stopVAD();
+    if (recognitionRef.current) {
+      try { recognitionRef.current.stop(); } catch (err) {}
+    }
+    clearTimers();
 
-    turnMetricsRef.current.tSpeechEnd = performance.now();
     turnMetricsRef.current.tSent = performance.now();
-
     initAudioContext(); 
     
     setMessages((prev) => [...prev, { id: `${Date.now()}-user`, sender: 'User', text: textToSend }]);
-    setLiveTranscript('');
+    setLiveTranscript(''); 
+    accumulatedTranscriptRef.current = ''; 
     
     setUserSpeaking(false);
     setAgentState('thinking');
@@ -151,59 +152,115 @@ export default function AudioInterface() {
     
     sendTextMessage(textToSend);
 
-    if (fallbackUnlockTimerRef.current) window.clearTimeout(fallbackUnlockTimerRef.current);
     fallbackUnlockTimerRef.current = window.setTimeout(() => {
       if (isProcessingTurnRef.current && isConnectedRef.current) {
         console.warn(`[client] Safety fallback: Unlocking microphone.`);
         isProcessingTurnRef.current = false;
         setAgentState('listening');
         setStatusText('Listening');
-        startVAD();
+        try { recognitionRef.current?.start(); } catch (err) {}
       }
     }, 15000);
 
-  }, [initAudioContext, sendTextMessage, stopVAD, startVAD]);
+  }, [initAudioContext, sendTextMessage, clearTimers]);
 
-  const sendToBackendRef = useRef(sendToBackend);
-  useEffect(() => { sendToBackendRef.current = sendToBackend; }, [sendToBackend]);
+  // OPTIMIZATION: Instant Force Submit Function
+  const forceSubmit = useCallback(() => {
+    if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+    
+    // Grab whatever text is currently accumulated + live transcript
+    const textToSubmit = (accumulatedTranscriptRef.current).trim();
+    
+    if (textToSubmit && isValidUtterance(textToSubmit) && !isProcessingTurnRef.current) {
+      console.log('[client] ⚡ INSTANT SUBMIT TRIGGERED VIA HOTKEY');
+      sendToBackend(textToSubmit);
+    }
+  }, [sendToBackend]);
 
-  // Local Whisper Worker Setup
+  // Hook up the Spacebar to trigger instant submission
   useEffect(() => {
-    workerRef.current = new Worker(new URL('../workers/whisper.worker.js', import.meta.url), { type: 'module' });
+    const handleKeyDown = (e) => {
+      if (e.code === 'Space' && agentState === 'listening' && !isProcessingTurnRef.current) {
+        e.preventDefault(); // Prevents page from scrolling down
+        forceSubmit();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [agentState, forceSubmit]);
 
-    workerRef.current.onmessage = (event) => {
-      const { status, data } = event.data;
-      
-      if (status === 'ready') {
-        setStatusText('Ready');
-      } else if (status === 'processing') {
-        setLiveTranscript(data); // "Transcribing..." status UI par dikhane ke liye
-      } else if (status === 'complete') {
-        const transcript = data.trim();
-        setLiveTranscript(transcript); // Final text UI par show hoga
-        
-        if (isValidUtterance(transcript) && !isProcessingTurnRef.current) {
-          console.log('[client] valid Whisper transcript received:', transcript);
-          sendToBackendRef.current(transcript);
+  const startRecognition = useCallback(() => {
+    const RecognitionCtor = getSpeechRecognition();
+    if (!RecognitionCtor) {
+      setStatusText('Speech recognition unsupported in this browser');
+      return;
+    }
+
+    if (recognitionRef.current) {
+      try { recognitionRef.current.stop(); } catch (err) {}
+    }
+
+    const recognition = new RecognitionCtor();
+    recognition.lang = 'en-US';
+    recognition.continuous = true;
+    recognition.interimResults = true; 
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      setStatusText('Listening');
+      setAgentState('listening');
+      setUserSpeaking(true);
+    };
+
+    recognition.onresult = (event) => {
+      if (isAiSpeakingRef.current || isProcessingTurnRef.current) return; 
+
+      let interim = '';
+      let final = '';
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          final += event.results[i][0].transcript + ' ';
         } else {
-          console.log('[client] Ignored Whisper transcript:', transcript);
-          setLiveTranscript('');
-          if (isConnectedRef.current && !isAiSpeakingRef.current) {
-            startVAD();
-          }
+          interim += event.results[i][0].transcript + ' ';
         }
-      } else if (status === 'error') {
-        console.error("Whisper Error:", data);
-        setStatusText('Whisper Error');
+      }
+
+      if (final) {
+        accumulatedTranscriptRef.current += final;
+      }
+
+      const displayText = (accumulatedTranscriptRef.current + interim).trim();
+      if (displayText) {
+        setLiveTranscript(displayText);
+        setUserSpeaking(true);
+      }
+
+      // FIX: Set timer back to 3.5 seconds so long answers aren't interrupted
+      if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = setTimeout(() => {
+        const textToSubmit = accumulatedTranscriptRef.current.trim();
+        if (textToSubmit && isValidUtterance(textToSubmit) && !isProcessingTurnRef.current) {
+          console.log('[client] Silence limit (3.5s) reached. Submitting answer.');
+          sendToBackend(textToSubmit);
+        } else {
+          accumulatedTranscriptRef.current = '';
+          setLiveTranscript('');
+        }
+      }, 4000); // 3.5s ensures you don't get cut off while thinking
+    };
+
+    recognition.onerror = () => {}; 
+
+    recognition.onend = () => {
+      if (isConnectedRef.current && !isAiSpeakingRef.current && !isProcessingTurnRef.current) {
+        try { recognition.start(); } catch (err) {}
       }
     };
 
-    workerRef.current.postMessage({ type: 'LOAD' });
-
-    return () => {
-      workerRef.current.terminate();
-    };
-  }, [startVAD]);
+    recognitionRef.current = recognition;
+    try { recognition.start(); } catch (err) {}
+  }, [sendToBackend]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -212,27 +269,35 @@ export default function AudioInterface() {
   useEffect(() => {
     isConnectedRef.current = isConnected;
     if (!isConnected) {
-      stopVAD();
+      clearTimers();
+      if (recognitionRef.current) {
+        try { recognitionRef.current.stop(); } catch (err) {}
+      }
       stopPlayback(); 
     }
-  }, [isConnected, stopPlayback, stopVAD]);
+  }, [isConnected, stopPlayback, clearTimers]);
 
   useEffect(() => {
     return () => {
-      clearTurnPauseTimer();
-      stopVAD();
+      clearTimers();
+      if (recognitionRef.current) {
+        try { recognitionRef.current.stop(); } catch (err) {}
+      }
       stopPlayback();
     };
-  }, [stopPlayback, clearTurnPauseTimer, stopVAD]);
+  }, [stopPlayback, clearTimers]);
 
   const toggleConnection = () => {
     if (isConnected) {
-      clearTurnPauseTimer();
-      stopVAD();
+      clearTimers();
+      if (recognitionRef.current) {
+        try { recognitionRef.current.stop(); } catch (err) {}
+      }
       setIsConnected(false);
       isProcessingTurnRef.current = false; 
       setMessages([]);
       setLiveTranscript('');
+      accumulatedTranscriptRef.current = '';
       setUserSpeaking(false);
       setAgentState('disconnected');
       setStatusText('Ready');
@@ -245,12 +310,12 @@ export default function AudioInterface() {
     setUserSpeaking(false);
     initAudioContext();
     
-    setMessages([{ id: 'welcome', sender: 'AI', text: 'Hello! I am EchoLoop. How can I help you today?' }]);
+    setMessages([{ id: 'welcome', sender: 'AI', text: 'Hello! I am your AI interviewer. Shall we begin?' }]);
     
     setTimeout(() => {
       setAgentState('listening');
       setStatusText('Listening');
-      startVAD();
+      startRecognition(); 
     }, 1000);
   };
 
@@ -262,9 +327,9 @@ export default function AudioInterface() {
         <div className="flex-1 flex flex-col relative p-10">
           <div className="text-center mb-12">
             <h2 className="text-3xl font-extrabold tracking-wide bg-clip-text text-transparent bg-linear-to-r from-cyan-400 to-blue-500">
-              EchoLoop Live
+              MockMate Voice
             </h2>
-            <p className="text-gray-400 mt-2 text-sm tracking-widest uppercase">Voice Assistant</p>
+            <p className="text-gray-400 mt-2 text-sm tracking-widest uppercase">AI Interview Agent</p>
           </div>
 
           <div className="flex justify-center items-center gap-16 mt-8 flex-1">
@@ -283,7 +348,7 @@ export default function AudioInterface() {
               <div
                 className={`w-40 h-40 rounded-full flex items-center justify-center text-3xl font-bold tracking-widest transition-all duration-500 ${!isConnected ? 'bg-gray-800/30 border border-gray-600/30 text-gray-600' : userSpeaking ? 'bg-amber-500/30 border-2 border-amber-400/80 shadow-[0_0_60px_rgba(251,191,36,0.6)] animate-pulse text-amber-100 scale-105' : 'bg-white/5 border border-white/10 shadow-lg text-gray-400 scale-100'}`}
               >
-                USER
+                YOU
               </div>
               <p className="mt-6 font-mono text-sm tracking-widest text-amber-400/70 uppercase">
                 {!isConnected ? 'Offline' : userSpeaking ? 'Speaking...' : 'Listening...'}
@@ -296,31 +361,36 @@ export default function AudioInterface() {
               onClick={toggleConnection}
               className={`px-10 py-4 rounded-full font-bold tracking-wide transition-all duration-300 shadow-xl backdrop-blur-md border ${isConnected ? 'bg-red-500/20 border-red-500/50 text-red-300 hover:bg-red-500/30 hover:shadow-[0_0_20px_rgba(239,68,68,0.4)]' : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 hover:bg-emerald-500/30 hover:shadow-[0_0_20px_rgba(16,185,129,0.4)]'}`}
             >
-              {isConnected ? 'Disconnect Agent' : 'Connect Agent'}
+              {isConnected ? 'End Interview' : 'Start Interview'}
             </button>
           </div>
 
-          <div className="mt-auto font-mono text-xs text-gray-500 flex justify-between px-4 uppercase">
+          <div className="mt-auto font-mono text-xs text-gray-500 flex justify-between items-center px-4 uppercase">
             <p>Connection: {isConnected ? <span className="text-emerald-400 font-bold">Live</span> : <span className="text-red-400">Offline</span>}</p>
             <p>Engine: {statusText}</p>
-            <p>Mic: {isConnected ? micState : 'Off'}</p>
+            {/* Display shortcut helper when listening */}
+            {agentState === 'listening' ? (
+               <p className="text-amber-400 font-bold animate-pulse">Press SPACE to Send</p>
+            ) : (
+               <p>Mic: {isConnected ? 'Active' : 'Off'}</p>
+            )}
           </div>
         </div>
 
-        <div className="w-[450px] bg-black/40 border-l border-white/10 p-6 flex flex-col relative z-10 shadow-inner">
+        <div className="w-112.5 bg-black/40 border-l border-white/10 p-6 flex flex-col relative z-10 shadow-inner">
           <h3 className="text-sm font-bold tracking-widest text-gray-400 uppercase mb-6 pb-4 border-b border-white/10">
-            Voice Transcript
+            Interview Transcript
           </h3>
 
           <div className="glass-scroll flex-1 overflow-y-auto pr-4 flex flex-col gap-6">
             {liveTranscript ? (
-              <div className="rounded-2xl border border-amber-500/20 bg-amber-900/20 p-4 text-sm text-amber-50">
+              <div className="rounded-2xl border border-amber-500/20 bg-amber-900/20 p-4 text-sm text-amber-50 transition-all">
                 {liveTranscript}
               </div>
             ) : null}
             {messages.length === 0 ? (
               <div className="flex h-full items-center justify-center text-gray-600 font-mono text-sm uppercase text-center px-4">
-                {isConnected ? 'Listening for conversation...' : 'Connect to start conversation'}
+                {isConnected ? 'Listening for your response...' : 'Connect to start interview'}
               </div>
             ) : (
               messages.map((msg, idx) => {
