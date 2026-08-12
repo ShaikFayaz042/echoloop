@@ -7,7 +7,14 @@ export const useAudioRecorder = (workerRef) => {
 
   const startRecording = useCallback(async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // FIX: Added WebRTC noise suppression, echo cancellation, and auto gain control
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
       mediaRecorderRef.current = new MediaRecorder(stream);
       // Whisper requires 16kHz sample rate
       audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });

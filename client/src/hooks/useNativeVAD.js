@@ -11,14 +11,36 @@ export const useNativeVAD = (onSpeechStart, onSpeechEnd) => {
 
   const startVAD = useCallback(async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // FIX 1: Added hardware AEC and Noise Suppression
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
       streamRef.current = stream;
       audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
       
       const source = audioContextRef.current.createMediaStreamSource(stream);
+      
+      // FIX 2: Implement Biquad Filters for human voice isolation (80Hz - 3400Hz)
+      const highpassFilter = audioContextRef.current.createBiquadFilter();
+      highpassFilter.type = 'highpass';
+      highpassFilter.frequency.value = 80; // Cut off AC rumble/wind
+
+      const lowpassFilter = audioContextRef.current.createBiquadFilter();
+      lowpassFilter.type = 'lowpass';
+      lowpassFilter.frequency.value = 3400; // Cut off high-pitched noise
+
       analyserRef.current = audioContextRef.current.createAnalyser();
       analyserRef.current.fftSize = 512;
-      source.connect(analyserRef.current);
+      analyserRef.current.smoothingTimeConstant = 0.2; // Added smoothing to ignore sudden audio spikes
+
+      // Connect pipeline: source -> highpass -> lowpass -> analyser
+      source.connect(highpassFilter);
+      highpassFilter.connect(lowpassFilter);
+      lowpassFilter.connect(analyserRef.current);
 
       const bufferLength = analyserRef.current.frequencyBinCount;
       const dataArray = new Uint8Array(bufferLength);

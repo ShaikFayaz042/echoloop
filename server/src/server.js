@@ -1,8 +1,11 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { initChatSession, streamGeminiResponse } from './services/geminiService.js';
-import { initPiperProcess, synthesizeTextToBuffer } from './services/piperService.js';
+import { createServer } from 'http';
+// FIX: Import the new factory function instead of the removed direct export
+import { createGeminiSession } from './services/geminiService.js';
+import { synthesizeTextToBuffer } from './services/piperService.js';
+import { initWebSocketServer } from './sockets/socketManager.js';
 
 dotenv.config();
 
@@ -17,31 +20,28 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'EchoLoop backend ready.' });
 });
 
+// Create the HTTP server explicitly so we can attach WebSockets
+const server = createServer(app);
+
+// Audio routing and Piper instances are now delegated to socketManager.js for per-session isolation.
+initWebSocketServer(server);
+
+// Keep the legacy POST route as a fallback (optional)
 app.post('/chat', async (req, res) => {
   const { text } = req.body || {};
-  if (!text || !text.trim()) {
-    return res.status(400).json({ error: 'Missing text' });
-  }
+  if (!text || !text.trim()) return res.status(400).json({ error: 'Missing text' });
 
-  console.log('[server] /chat request received', text);
   try {
-    const reply = await streamGeminiResponse(text, (chunk) => {
-      console.log('[server] gemini stream chunk received');
-    });
-
-    console.log('[server] generated reply', reply);
-
-    let audioBase64 = null;
-    try {
-      const speechText = String(reply || '').replace(/\s+/g, ' ').trim();
-      const audioBuffer = await synthesizeTextToBuffer(speechText);
-      audioBase64 = audioBuffer.toString('base64');
-      console.log('[server] piper audio ready', audioBase64.length);
-    } catch (audioError) {
-      console.error('[server] piper audio generation failed', audioError);
-    }
-
-    res.json({ reply, audioBase64, sampleRate: 22050 });
+    // FIX: Instantiate a temporary Gemini session for this legacy HTTP request
+    const gemini = createGeminiSession();
+    
+    // Call the method on the newly created instance
+    const reply = await gemini.streamGeminiResponse(text, () => {});
+    const speechText = String(reply || '').replace(/\s+/g, ' ').trim();
+    
+    // Note: This still uses the slow one-off buffer method for HTTP fallbacks
+    const audioBuffer = await synthesizeTextToBuffer(speechText);
+    res.json({ reply, audioBase64: audioBuffer.toString('base64'), sampleRate: 22050 });
   } catch (error) {
     console.error('[server] /chat failed', error);
     res.status(500).json({ error: 'Unable to generate reply' });
@@ -49,10 +49,6 @@ app.post('/chat', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-  console.log(`[server] Express server running on http://localhost:${PORT}`);
-  console.log('[server] initializing chat session');
-  initChatSession();
-  console.log('[server] initializing Piper process');
-  initPiperProcess(() => {});
+server.listen(PORT, () => {
+  console.log(`[server] Express & WebSocket server running on port ${PORT}`);
 });

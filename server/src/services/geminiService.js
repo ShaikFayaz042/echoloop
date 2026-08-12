@@ -22,12 +22,12 @@ Do NOT use markdown formatting, asterisks, bolding, or emojis.
 Spell out numbers if they are complex.
 `;
 
-// We use the Chats module to maintain conversation history automatically
-let chatSession = null;
-
-export const initChatSession = () => {
-    console.log('[gemini] initializing chat session');
-    chatSession = ai.chats.create({
+// FIX: Factory function to create an isolated Gemini session per WebSocket connection
+export const createGeminiSession = () => {
+    console.log('[gemini] initializing isolated chat session');
+    
+    // Private chat session state for this specific user
+    let chatSession = ai.chats.create({
         model: MODEL_NAME,
         config: {
             systemInstruction: SYSTEM_INSTRUCTION,
@@ -36,44 +36,67 @@ export const initChatSession = () => {
             candidateCount: 1,
         }
     });
-    console.log('[gemini] chat session initialized');
-};
 
-export const streamGeminiResponse = async (userText, onTextChunk) => {
-    console.log('[gemini] sending user message', userText);
-    if (!chatSession) {
-        initChatSession();
-    }
+    const streamGeminiResponse = async (userText, onTextChunk) => {
+        console.log('[gemini] sending user message:', userText);
 
-    try {
-        // Send the user's message and request a streaming response
-        const responseStream = await chatSession.sendMessageStream({ message: userText });
+        try {
+            // Send the user's message and request a streaming response
+            const responseStream = await chatSession.sendMessageStream({ message: userText });
 
-        let fullResponse = "";
+            let fullResponse = "";
 
-        // Iterate over the chunks as they arrive from Google's servers
-        for await (const chunk of responseStream) {
-            console.log('[gemini] received stream chunk');
-            const chunkText = chunk.text;
-            if (chunkText) {
-                fullResponse += chunkText;
-                
-                // Pass the chunk back to the caller immediately
-                if (onTextChunk) {
-                    onTextChunk(chunkText);
+            // Iterate over the chunks as they arrive from Google's servers
+            for await (const chunk of responseStream) {
+                console.log('[gemini] received stream chunk');
+                const chunkText = chunk.text;
+                if (chunkText) {
+                    fullResponse += chunkText;
+                    
+                    // Pass the chunk back to the caller immediately
+                    if (onTextChunk) {
+                        onTextChunk(chunkText);
+                    }
                 }
             }
+            
+            console.log('[gemini] response complete:', fullResponse);
+            return fullResponse;
+            
+        } catch (error) {
+            // FIX: Beautified Error Logging for better backend visibility
+            console.error('\n🔴 ================================================== 🔴');
+            console.error('              GEMINI API CONNECTION ERROR               ');
+            console.error('🔴 ================================================== 🔴');
+            console.error(`=> Details: ${error.message || error}`);
+            console.error('========================================================\n');
+            
+            const fallbackMessage = "I'm sorry, I am having trouble connecting to my brain right now.";
+            
+            // FIX: Pass the error message back through the chunk callback so Piper speaks it
+            if (onTextChunk) {
+                onTextChunk(fallbackMessage);
+            }
+            
+            return fallbackMessage;
         }
-        
-        console.log('[gemini] response complete', fullResponse);
-        return fullResponse;
-    } catch (error) {
-        console.error('[gemini] error communicating with Gemini API:', error);
-        return "I'm sorry, I am having trouble connecting to my brain right now.";
-    }
-};
+    };
 
-export const resetChat = () => {
-    chatSession = null;
-    initChatSession();
+    const resetChat = () => {
+        console.log('[gemini] resetting isolated chat session');
+        chatSession = ai.chats.create({
+            model: MODEL_NAME,
+            config: {
+                systemInstruction: SYSTEM_INSTRUCTION,
+                temperature: 0.3,
+                maxOutputTokens: 260,
+                candidateCount: 1,
+            }
+        });
+    };
+
+    return {
+        streamGeminiResponse,
+        resetChat
+    };
 };

@@ -1,6 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
+import { useWebSocket } from '../hooks/useWebSocket';
+import { useAudioPlayback } from '../hooks/useAudioPlayback';
+import { useContinuousAudio } from '../hooks/useContinuousAudio'; 
 
-// 1. Custom Scrollbar Styling for Glassmorphism
+// Custom Scrollbar Styling for Glassmorphism
 const ScrollbarStyles = () => (
   <style>
     {`
@@ -17,33 +20,274 @@ const getSpeechRecognition = () => {
   return window.SpeechRecognition || window.webkitSpeechRecognition || null;
 };
 
-const buildReply = (text) => {
-  const normalized = text.trim().toLowerCase();
-  if (!normalized) return "I didn’t catch that. Please try again.";
-  if (normalized.includes('hello') || normalized.includes('hi')) return 'Hello! I am EchoLoop and I am ready to help.';
-  if (normalized.includes('name')) return 'I am EchoLoop, your local voice assistant.';
-  if (normalized.includes('how are you')) return 'I am doing well and I am listening for your next request.';
-  return `You said: ${text}. I am responding locally right now.`;
+const isValidUtterance = (text) => {
+  const cleanText = text.toLowerCase().replace(/[.,!?]/g, '').trim();
+  const fillers = ['um', 'umm', 'uh', 'uhh', 'ah', 'ahh', 'like', 'so', 'aaa'];
+  
+  const words = cleanText.split(' ');
+  const isOnlyFillers = words.every(word => fillers.includes(word));
+  
+  if (isOnlyFillers || cleanText.length < 3) {
+    return false;
+  }
+  return true;
 };
 
-// 2. Main Glassmorphic UI Component
 export default function AudioInterface() {
   const [isConnected, setIsConnected] = useState(false);
   const [agentState, setAgentState] = useState('disconnected');
   const [userSpeaking, setUserSpeaking] = useState(false);
   const [messages, setMessages] = useState([]);
-  const [statusText, setStatusText] = useState('Ready');
+  const [statusText, setStatusText] = useState('Loading Model...');
   const [liveTranscript, setLiveTranscript] = useState('');
 
-  const recognitionRef = useRef(null);
   const isConnectedRef = useRef(false);
-  const audioContextRef = useRef(null);
   const chatEndRef = useRef(null);
   const turnPauseTimerRef = useRef(null);
+  const fallbackUnlockTimerRef = useRef(null); 
+  const aiMessageTextRef = useRef(''); 
+  const turnMetricsRef = useRef({ tSpeechEnd: 0, tSent: 0 });
+  const isFirstChunkRef = useRef(true);
+  
+  const isAiSpeakingRef = useRef(false);
+  const isProcessingTurnRef = useRef(false); 
+
+  // Dual-Pipeline Refs
+  const workerRef = useRef(null); // Main STT (Whisper)
+  const visualRecognitionRef = useRef(null); // UI-Only STT (Browser)
+  const visualTextRef = useRef(''); // Helps accumulate visual text if browser STT restarts
+
+  const { playPCMChunk, stopPlayback, initAudioContext, getAudioClock } = useAudioPlayback();
+
+  const clearTurnPauseTimer = useCallback(() => {
+    if (turnPauseTimerRef.current) {
+      window.clearTimeout(turnPauseTimerRef.current);
+      turnPauseTimerRef.current = null;
+    }
+    if (fallbackUnlockTimerRef.current) {
+      window.clearTimeout(fallbackUnlockTimerRef.current);
+      fallbackUnlockTimerRef.current = null;
+    }
+  }, []);
+
+  const handleTextChunk = useCallback((chunkText) => {
+    aiMessageTextRef.current += chunkText;
+    setMessages((prev) => {
+      const newMessages = [...prev];
+      if (newMessages.length > 0 && newMessages[newMessages.length - 1].sender === 'AI') {
+        newMessages[newMessages.length - 1].text = aiMessageTextRef.current;
+      }
+      return newMessages;
+    });
+  }, []);
+
+  const handleSpeechStart = useCallback(() => {
+    setUserSpeaking(true);
+    setAgentState('listening');
+    setStatusText('Hearing you...');
+  }, []);
+
+  // 1. Initialize Whisper (VAD hook handles recording the audio)
+  const { micState, startVAD, stopVAD } = useContinuousAudio(workerRef, handleSpeechStart);
+
+  // Wrappers to control both STT pipelines together
+  const startListening = useCallback(() => {
+    visualTextRef.current = '';
+    setLiveTranscript('');
+    startVAD(); // Start recording for Whisper
+    if (visualRecognitionRef.current) {
+      try { visualRecognitionRef.current.start(); } catch (err) {}
+    }
+  }, [startVAD]);
+
+  const stopListening = useCallback(() => {
+    stopVAD(); // Stop recording for Whisper
+    if (visualRecognitionRef.current) {
+      try { visualRecognitionRef.current.stop(); } catch (err) {}
+    }
+  }, [stopVAD]);
+
+  const handleAudioChunk = useCallback((chunk) => {
+    if (isFirstChunkRef.current) {
+      const tFirstAudio = performance.now();
+      const roundtripTime = (tFirstAudio - turnMetricsRef.current.tSent).toFixed(2);
+      console.log(`[Telemetry] [Frontend] First audio chunk received! Network roundtrip: ${roundtripTime}ms`);
+      isFirstChunkRef.current = false;
+    }
+
+    if (fallbackUnlockTimerRef.current) {
+      window.clearTimeout(fallbackUnlockTimerRef.current);
+      fallbackUnlockTimerRef.current = null;
+    }
+
+    isAiSpeakingRef.current = true;
+    
+    // Shut off both mics while AI speaks to prevent feedback
+    stopListening();
+
+    setAgentState('speaking');
+    setUserSpeaking(false);
+    setStatusText('Assistant speaking');
+
+    playPCMChunk(chunk);
+
+    const { currentTime, expectedEndTime } = getAudioClock();
+    const timeUntilEndMs = Math.max(0, (expectedEndTime - currentTime) * 1000);
+
+    if (turnPauseTimerRef.current) window.clearTimeout(turnPauseTimerRef.current);
+    
+    turnPauseTimerRef.current = window.setTimeout(() => {
+      isAiSpeakingRef.current = false;
+      isFirstChunkRef.current = true;
+      isProcessingTurnRef.current = false; 
+      
+      if (isConnectedRef.current) {
+        setAgentState('listening');
+        setStatusText('Listening');
+        setUserSpeaking(false);
+        startListening(); // Re-enable both mics when AI is done
+      }
+    }, timeUntilEndMs + 300); 
+  }, [playPCMChunk, getAudioClock, stopListening, startListening]);
+
+  const { sendTextMessage, sendAbortSignal } = useWebSocket('ws://localhost:5000', handleAudioChunk, handleTextChunk);
+
+  // This is ONLY called when Whisper finishes generating text
+  const sendToBackend = useCallback((text) => {
+    const textToSend = text.trim();
+    if (!textToSend) return; 
+    
+    if (isProcessingTurnRef.current) return; 
+    isProcessingTurnRef.current = true; 
+
+    stopListening(); // Stop everything while we process
+
+    turnMetricsRef.current.tSpeechEnd = performance.now();
+    turnMetricsRef.current.tSent = performance.now();
+
+    initAudioContext(); 
+    
+    // Overwrite the messy visual transcript with the perfect Whisper text
+    setMessages((prev) => [...prev, { id: `${Date.now()}-user`, sender: 'User', text: textToSend }]);
+    setLiveTranscript(''); 
+    visualTextRef.current = '';
+    
+    setUserSpeaking(false);
+    setAgentState('thinking');
+    setStatusText('Thinking');
+    
+    aiMessageTextRef.current = ''; 
+    const aiMessageId = `${Date.now()}-ai`;
+    setMessages((prev) => [...prev, { id: aiMessageId, sender: 'AI', text: '' }]); 
+    
+    sendTextMessage(textToSend);
+
+    if (fallbackUnlockTimerRef.current) window.clearTimeout(fallbackUnlockTimerRef.current);
+    fallbackUnlockTimerRef.current = window.setTimeout(() => {
+      if (isProcessingTurnRef.current && isConnectedRef.current) {
+        console.warn(`[client] Safety fallback: Unlocking microphone.`);
+        isProcessingTurnRef.current = false;
+        setAgentState('listening');
+        setStatusText('Listening');
+        startListening();
+      }
+    }, 15000);
+
+  }, [initAudioContext, sendTextMessage, stopListening, startListening]);
+
+  const sendToBackendRef = useRef(sendToBackend);
+  useEffect(() => { sendToBackendRef.current = sendToBackend; }, [sendToBackend]);
 
   useEffect(() => {
-    console.log('[client] voice UI starting');
-  }, []);
+    // ==========================================
+    // PIPELINE 1: Whisper Web Worker (The Truth)
+    // ==========================================
+    workerRef.current = new Worker(new URL('../workers/whisper.worker.js', import.meta.url), { type: 'module' });
+
+    workerRef.current.onmessage = (event) => {
+      const { status, data } = event.data;
+      
+      if (status === 'ready') {
+        setStatusText('Ready');
+      } else if (status === 'processing') {
+        setLiveTranscript('Finalizing text...'); 
+      } else if (status === 'complete') {
+        const transcript = data.trim();
+        
+        if (isValidUtterance(transcript) && !isProcessingTurnRef.current) {
+          console.log('[client] Whisper final text ready, sending to backend:', transcript);
+          sendToBackendRef.current(transcript); // Trigger the swap and send
+        } else {
+          console.log('[client] Ignored empty/filler Whisper transcript.');
+          setLiveTranscript('');
+          visualTextRef.current = '';
+          if (isConnectedRef.current && !isAiSpeakingRef.current) {
+            startListening(); // Resume if it was just background noise
+          }
+        }
+      } else if (status === 'error') {
+        console.error("Whisper Error:", data);
+        setStatusText('Whisper Error');
+      }
+    };
+
+    workerRef.current.postMessage({ type: 'LOAD' });
+
+    // ==========================================
+    // PIPELINE 2: Browser STT (Visual Illusion)
+    // ==========================================
+    const RecognitionCtor = getSpeechRecognition();
+    if (RecognitionCtor) {
+      const recognition = new RecognitionCtor();
+      recognition.lang = 'en-US';
+      recognition.continuous = true;
+      recognition.interimResults = true; 
+      recognition.maxAlternatives = 1;
+
+      recognition.onresult = (event) => {
+        if (isAiSpeakingRef.current || isProcessingTurnRef.current) return; 
+
+        let interim = '';
+        let final = '';
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) {
+            final += event.results[i][0].transcript + ' ';
+          } else {
+            interim += event.results[i][0].transcript + ' ';
+          }
+        }
+
+        // Add finalized chunks to the visual reference buffer
+        visualTextRef.current += final;
+        
+        // Show the combined text on UI immediately
+        const displayText = (visualTextRef.current + interim).trim();
+        if (displayText) {
+          setLiveTranscript(displayText);
+          setUserSpeaking(true);
+        }
+      };
+
+      recognition.onerror = () => {}; // Fail silently, Whisper is the real boss anyway
+
+      // If browser cuts out after 10-15s, instantly restart it so the UI doesn't freeze
+      recognition.onend = () => {
+        if (isConnectedRef.current && !isAiSpeakingRef.current && !isProcessingTurnRef.current) {
+          try { recognition.start(); } catch (err) {}
+        }
+      };
+
+      visualRecognitionRef.current = recognition;
+    }
+
+    return () => {
+      workerRef.current.terminate();
+      if (visualRecognitionRef.current) {
+        try { visualRecognitionRef.current.stop(); } catch (err) {}
+      }
+    };
+  }, [startListening]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -52,259 +296,57 @@ export default function AudioInterface() {
   useEffect(() => {
     isConnectedRef.current = isConnected;
     if (!isConnected) {
-      recognitionRef.current?.stop();
-      recognitionRef.current = null;
-      setLiveTranscript('');
-      setUserSpeaking(false);
-      setAgentState('disconnected');
-      setStatusText('Ready');
+      stopListening();
+      stopPlayback(); 
     }
-  }, [isConnected]);
+  }, [isConnected, stopPlayback, stopListening]);
 
   useEffect(() => {
     return () => {
-      if (turnPauseTimerRef.current) {
-        window.clearTimeout(turnPauseTimerRef.current);
-      }
-      recognitionRef.current?.stop();
+      clearTurnPauseTimer();
+      stopListening();
+      stopPlayback();
     };
-  }, []);
-
-  const clearTurnPauseTimer = () => {
-    if (turnPauseTimerRef.current) {
-      window.clearTimeout(turnPauseTimerRef.current);
-      turnPauseTimerRef.current = null;
-    }
-  };
-
-  const stopRecognition = () => {
-    clearTurnPauseTimer();
-    if (recognitionRef.current) {
-      recognitionRef.current.stop();
-      recognitionRef.current = null;
-    }
-  };
-
-  const speakText = (text) => {
-    console.log('[client] waiting for Piper audio for', text);
-    setAgentState('speaking');
-    setUserSpeaking(false);
-    setStatusText('Assistant speaking');
-  };
-
-  const playPiperAudio = async (audioBase64, sampleRate = 22050) => {
-    if (!audioBase64) {
-      return false;
-    }
-
-    console.log('[client] playing Piper audio', audioBase64.length, 'bytes');
-    if (typeof window === 'undefined') {
-      return false;
-    }
-
-    try {
-      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContextCtor) {
-        return false;
-      }
-
-      const audioContext = audioContextRef.current || new AudioContextCtor();
-      audioContextRef.current = audioContext;
-      await audioContext.resume();
-
-      const binaryString = atob(audioBase64);
-      const bytes = new Uint8Array(binaryString.length);
-      for (let index = 0; index < binaryString.length; index += 1) {
-        bytes[index] = binaryString.charCodeAt(index);
-      }
-
-      const int16Data = new Int16Array(bytes.buffer);
-      const float32Data = new Float32Array(int16Data.length);
-      for (let index = 0; index < int16Data.length; index += 1) {
-        float32Data[index] = int16Data[index] / 32768;
-      }
-
-      const audioBuffer = audioContext.createBuffer(1, float32Data.length, sampleRate);
-      audioBuffer.getChannelData(0).set(float32Data);
-
-      const source = audioContext.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(audioContext.destination);
-
-      stopRecognition();
-      setAgentState('speaking');
-      setUserSpeaking(false);
-      setStatusText('Assistant speaking');
-
-      source.onended = () => {
-        if (isConnectedRef.current) {
-          clearTurnPauseTimer();
-          turnPauseTimerRef.current = window.setTimeout(() => {
-            setAgentState('listening');
-            setStatusText('Listening');
-            if (recognitionRef.current === null) {
-              startRecognition();
-            }
-          }, 450);
-        }
-      };
-
-      source.start();
-
-      return true;
-    } catch (error) {
-      console.error('[client] Piper audio playback failed', error);
-      return false;
-    }
-  };
-
-  const sendToBackend = async (text) => {
-    console.log('[client] sending turn to backend', text);
-    try {
-      const response = await fetch('http://localhost:5000/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Backend returned ${response.status}`);
-      }
-
-      const data = await response.json();
-      const reply = data.reply || 'I am here and ready to help.';
-      console.log('[client] backend reply received', reply);
-      if (data.audioBase64) {
-        await playPiperAudio(data.audioBase64, data.sampleRate || 22050);
-      }
-      return reply;
-    } catch (error) {
-      console.error('[client] backend chat error', error);
-      return buildReply(text);
-    }
-  };
-
-  const startRecognition = () => {
-    console.log('[client] starting speech recognition');
-    const RecognitionCtor = getSpeechRecognition();
-    if (!RecognitionCtor) {
-      setStatusText('Speech recognition unsupported in this browser');
-      return;
-    }
-
-    if (recognitionRef.current) {
-      recognitionRef.current.stop();
-    }
-
-    const recognition = new RecognitionCtor();
-    recognition.lang = 'en-US';
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
-
-    recognition.onstart = () => {
-      console.log('[client] speech recognition started');
-      setStatusText('Listening');
-      setAgentState('listening');
-      setUserSpeaking(true);
-    };
-
-    recognition.onresult = (event) => {
-      let interimTranscript = '';
-      let finalTranscript = '';
-
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        const text = result[0].transcript.trim();
-        if (result.isFinal) {
-          finalTranscript += `${text} `;
-        } else {
-          interimTranscript += `${text} `;
-        }
-      }
-
-      if (interimTranscript) {
-        setLiveTranscript(interimTranscript.trim());
-        setUserSpeaking(true);
-        setAgentState('listening');
-        setStatusText('Hearing you');
-      }
-
-      if (finalTranscript) {
-        const transcript = finalTranscript.trim();
-        console.log('[client] final transcript received', transcript);
-        setLiveTranscript('');
-        setMessages((prev) => [...prev, { id: `${Date.now()}-user`, sender: 'User', text: transcript }]);
-        setUserSpeaking(false);
-        setAgentState('thinking');
-        setStatusText('Thinking');
-
-        sendToBackend(transcript).then((reply) => {
-          setMessages((prev) => [...prev, { id: `${Date.now()}-ai`, sender: 'AI', text: reply }]);
-          speakText(reply);
-        });
-      }
-    };
-
-    recognition.onerror = (event) => {
-      console.error('[client] speech recognition error', event.error);
-      setStatusText(`Recognition error: ${event.error}`);
-      setAgentState('listening');
-    };
-
-    recognition.onend = () => {
-      if (isConnectedRef.current && recognitionRef.current === recognition) {
-        recognition.start();
-      }
-    };
-
-    recognitionRef.current = recognition;
-    recognition.start();
-  };
-
-  useEffect(() => {
-    if (isConnected) {
-      startRecognition();
-      return () => {
-        clearTurnPauseTimer();
-        recognitionRef.current?.stop();
-        recognitionRef.current = null;
-      };
-    }
-  }, [isConnected]);
+  }, [stopPlayback, clearTurnPauseTimer, stopListening]);
 
   const toggleConnection = () => {
     if (isConnected) {
       clearTurnPauseTimer();
-      recognitionRef.current?.stop();
-      recognitionRef.current = null;
+      stopListening();
       setIsConnected(false);
+      isProcessingTurnRef.current = false; 
       setMessages([]);
+      setLiveTranscript('');
+      visualTextRef.current = '';
+      setUserSpeaking(false);
+      setAgentState('disconnected');
+      setStatusText('Ready');
+      sendAbortSignal(); 
       return;
     }
 
-    console.log('[client] session started');
     setIsConnected(true);
     setAgentState('speaking');
     setUserSpeaking(false);
-    setMessages([
-      {
-        id: 'welcome',
-        sender: 'AI',
-        text: 'Hello! I am EchoLoop and I am ready to help. I will respond first and then listen for your next message.'
-      }
-    ]);
-    speakText('Hello! I am EchoLoop and I am ready to help. I will respond first and then listen for your next message.');
+    initAudioContext();
+    
+    setMessages([{ id: 'welcome', sender: 'AI', text: 'Hello! I am EchoLoop. How can I help you today?' }]);
+    
+    setTimeout(() => {
+      setAgentState('listening');
+      setStatusText('Listening');
+      startListening(); // Turn on both pipelines
+    }, 1000);
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-950 via-gray-900 to-black text-gray-100 flex items-center justify-center p-6 font-sans">
+    <div className="min-h-screen bg-linear-to-br from-slate-950 via-gray-900 to-black text-gray-100 flex items-center justify-center p-6 font-sans">
       <ScrollbarStyles />
 
       <div className="flex w-full max-w-6xl h-[85vh] bg-white/5 backdrop-blur-2xl border border-white/10 rounded-3xl shadow-[0_8px_32px_rgba(0,0,0,0.5)] overflow-hidden">
         <div className="flex-1 flex flex-col relative p-10">
           <div className="text-center mb-12">
-            <h2 className="text-3xl font-extrabold tracking-wide bg-clip-text text-transparent bg-gradient-to-r from-cyan-400 to-blue-500">
+            <h2 className="text-3xl font-extrabold tracking-wide bg-clip-text text-transparent bg-linear-to-r from-cyan-400 to-blue-500">
               EchoLoop Live
             </h2>
             <p className="text-gray-400 mt-2 text-sm tracking-widest uppercase">Voice Assistant</p>
@@ -345,8 +387,8 @@ export default function AudioInterface() {
 
           <div className="mt-auto font-mono text-xs text-gray-500 flex justify-between px-4 uppercase">
             <p>Connection: {isConnected ? <span className="text-emerald-400 font-bold">Live</span> : <span className="text-red-400">Offline</span>}</p>
-            <p>Engine: {isConnected ? statusText : 'Disconnected'}</p>
-            <p>Mic: {isConnected ? 'Listening' : 'Off'}</p>
+            <p>Engine: {statusText}</p>
+            <p>Mic: {isConnected ? micState : 'Off'}</p>
           </div>
         </div>
 
@@ -357,7 +399,7 @@ export default function AudioInterface() {
 
           <div className="glass-scroll flex-1 overflow-y-auto pr-4 flex flex-col gap-6">
             {liveTranscript ? (
-              <div className="rounded-2xl border border-amber-500/20 bg-amber-900/20 p-4 text-sm text-amber-50">
+              <div className="rounded-2xl border border-amber-500/20 bg-amber-900/20 p-4 text-sm text-amber-50 transition-all">
                 {liveTranscript}
               </div>
             ) : null}

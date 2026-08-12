@@ -1,7 +1,9 @@
 import { pipeline, env } from '@xenova/transformers';
 
-// Tell Transformers.js to download models from the Hugging Face Hub
-env.allowLocalModels = false;
+// FIX: Tell Transformers.js to look for the model locally (e.g., in the public directory)
+// This disables external downloads and restores your offline capability.
+env.allowLocalModels = true;
+env.allowRemoteModels = false;
 
 class PipelineSingleton {
     static task = 'automatic-speech-recognition';
@@ -22,14 +24,20 @@ self.addEventListener('message', async (event) => {
     const { type, audio } = event.data;
 
     if (type === 'LOAD') {
-        console.log('[worker] whisper model download starting');
-        self.postMessage({ status: 'loading', data: 'Loading Whisper model...' });
-        await PipelineSingleton.getInstance(x => {
-            console.log('[worker] whisper download progress', x);
-            self.postMessage({ status: 'progress', data: x });
-        });
-        console.log('[worker] whisper model ready');
-        self.postMessage({ status: 'ready', data: 'Model ready' });
+        console.log('[worker] whisper model loading starting');
+        self.postMessage({ status: 'loading', data: 'Loading local Whisper model...' });
+        
+        try {
+            await PipelineSingleton.getInstance(x => {
+                console.log('[worker] whisper load progress', x);
+                self.postMessage({ status: 'progress', data: x });
+            });
+            console.log('[worker] whisper model ready');
+            self.postMessage({ status: 'ready', data: 'Model ready' });
+        } catch (err) {
+            console.error('[worker] error loading model locally:', err);
+            self.postMessage({ status: 'error', data: 'Failed to load local model. Check public/models folder.' });
+        }
     } 
     
     if (type === 'TRANSCRIBE') {
@@ -37,8 +45,13 @@ self.addEventListener('message', async (event) => {
         self.postMessage({ status: 'processing', data: 'Transcribing...' });
         try {
             const transcriber = await PipelineSingleton.getInstance();
-            // Run inference on the 16kHz Float32Array audio data
-            const result = await transcriber(audio);
+            
+            // FIX: Added chunk_length_s and stride_length_s to bypass the 30-second model limit
+            const result = await transcriber(audio, {
+                chunk_length_s: 30,
+                stride_length_s: 5
+            });
+            
             console.log('[worker] whisper transcription complete', result?.text);
             self.postMessage({ status: 'complete', data: result.text });
         } catch (error) {

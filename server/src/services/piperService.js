@@ -8,45 +8,41 @@ const __dirname = path.dirname(__filename);
 const isWindows = process.platform === 'win32';
 const PIPER_EXE = isWindows ? 'piper.exe' : 'piper';
 const PIPER_PATH = path.join(__dirname, '..', '..', 'piper_tts', PIPER_EXE);
-const MODEL_PATH = path.join(__dirname, '..', '..', 'piper_tts', 'en_US-lessac-medium.onnx');
+const MODEL_PATH = path.join(__dirname, '..', '..', 'piper_tts', 'en_US-amy-medium.onnx');
 
-let piperProcess = null;
-let onAudioDataCallback = null;
-
-export const initPiperProcess = (onAudioData) => {
-    console.log('[piper] initializing Piper process');
-    if (piperProcess) {
-        console.warn('[piper] process is already running.');
-        return;
-    }
-
-    onAudioDataCallback = onAudioData;
+// FIX: Factory function to create an isolated Piper process per connection
+export const createPiperInstance = (onAudioData) => {
+    console.log('[piper] initializing isolated Piper process');
+    let processInstance = null;
+    let currentTurnMeta = null;
 
     try {
-        piperProcess = spawn(PIPER_PATH, [
+        processInstance = spawn(PIPER_PATH, [
             '--model', MODEL_PATH,
-            '--output-raw'
+            '--output-raw',
+            '--length-scale', '0.8'
         ]);
     } catch (error) {
         console.error('[piper] failed to start process', error);
-        piperProcess = null;
-        return;
+        return null;
     }
 
-    piperProcess.on('error', (error) => {
+    processInstance.on('error', (error) => {
         console.error('[piper] process launch failed', error);
-        piperProcess = null;
+        processInstance = null;
     });
 
     // Capture the raw audio chunks streaming out of Piper
-    piperProcess.stdout.on('data', (chunk) => {
+    processInstance.stdout.on('data', (chunk) => {
         console.log('[piper] audio chunk received', chunk.length);
-        if (onAudioDataCallback) {
-            onAudioDataCallback(chunk);
+        if (onAudioData) {
+            onAudioData(chunk, currentTurnMeta);
+            // Clear telemetry meta after the first chunk is sent
+            currentTurnMeta = null; 
         }
     });
 
-    piperProcess.stderr.on('data', (data) => {
+    processInstance.stderr.on('data', (data) => {
         // Piper logs debug info (like processing speed) to stderr
         const message = data.toString();
         if (message.includes('error') || message.includes('Error')) {
@@ -54,27 +50,42 @@ export const initPiperProcess = (onAudioData) => {
         }
     });
 
-    piperProcess.on('close', (code) => {
+    processInstance.on('close', (code) => {
         console.log(`[piper] process exited with code ${code}`);
-        piperProcess = null;
+        processInstance = null;
     });
+
+    const synthesizeText = (text, turnMeta = null) => {
+        const speechText = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!speechText) {
+            console.warn('[piper] no text provided for synthesis.');
+            return;
+        }
+
+        if (!processInstance || !processInstance.stdin.writable) {
+            console.error('[piper] process is not ready to receive text.');
+            return;
+        }
+        
+        console.log('[piper] synthesizing text', speechText);
+        currentTurnMeta = turnMeta;
+        processInstance.stdin.write(speechText + '\n');
+    };
+
+    const stopPiper = () => {
+        if (processInstance) {
+            processInstance.kill();
+            processInstance = null;
+        }
+    };
+
+    return {
+        synthesizeText,
+        stopPiper
+    };
 };
 
-export const synthesizeText = (text) => {
-    const speechText = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!speechText) {
-        console.warn('[piper] no text provided for synthesis.');
-        return;
-    }
-
-    if (!piperProcess || !piperProcess.stdin.writable) {
-        console.error('[piper] process is not ready to receive text.');
-        return;
-    }
-    console.log('[piper] synthesizing text', speechText);
-    piperProcess.stdin.write(speechText + '\n');
-};
-
+// Kept for the legacy HTTP fallback route
 export const synthesizeTextToBuffer = (text) => {
     return new Promise((resolve, reject) => {
         const speechText = String(text || '').replace(/\s+/g, ' ').trim();
@@ -118,11 +129,4 @@ export const synthesizeTextToBuffer = (text) => {
         child.stdin.write(speechText + '\n');
         child.stdin.end();
     });
-};
-
-export const stopPiper = () => {
-    if (piperProcess) {
-        piperProcess.kill();
-        piperProcess = null;
-    }
 };

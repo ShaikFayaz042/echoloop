@@ -65,7 +65,9 @@ export const useAudioPlayback = () => {
       try {
         source.stop();
         source.disconnect();
-      } catch (err) {}
+      } catch (err) {
+        console.log(err);
+      }
     });
     activeSourcesRef.current = [];
     
@@ -76,5 +78,21 @@ export const useAudioPlayback = () => {
     }
   }, []);
 
-  return { playPCMChunk, pausePlayback, resumePlayback, stopPlayback, initAudioContext };
+  // FIX: Expose hardware clock times to fix the mic unlocking sync bug
+  const getAudioClock = useCallback(() => {
+    if (!audioCtxRef.current) return { currentTime: 0, expectedEndTime: 0 };
+    return {
+      currentTime: audioCtxRef.current.currentTime,
+      expectedEndTime: nextStartTimeRef.current
+    };
+  }, []);
+
+  return { 
+    playPCMChunk, 
+    pausePlayback, 
+    resumePlayback, 
+    stopPlayback, 
+    initAudioContext,
+    getAudioClock 
+  };
 };
