@@ -2,18 +2,20 @@
 
 ## 1. Project Overview
 
-EchoLoop is a local-first voice assistant prototype that combines:
-- a React/Vite frontend for the conversational UI
-- a Node/Express backend for chat orchestration
-- Google Gemini for language response generation
+EchoLoop is a voice-first conversational assistant prototype that combines:
+- a React + Vite frontend for the UI and browser voice flow
+- a Node.js backend for orchestration and session handling
+- Google Gemini for language generation
 - Piper TTS for speech synthesis
-- browser speech recognition for user input
+- browser-native speech recognition for microphone input
 
-The current architecture is designed to make the assistant feel conversational: the user speaks, the browser captures the transcript, the backend asks Gemini for a reply, and the backend synthesizes speech with Piper before sending audio back to the browser.
+The current design is intentionally simple and stable: the browser listens with Web Speech API, the user transcript is sent to the backend, Gemini generates the reply, and Piper converts the response into PCM audio for playback in the browser.
+
+This version is the clean native-STT architecture. Older local Whisper and custom VAD experiments are not part of the active runtime path.
 
 ---
 
-## 2. Folder Structure
+## 2. Current Folder Structure
 
 ```text
 echoloop/
@@ -22,7 +24,7 @@ echoloop/
 │   ├── package.json
 │   ├── vite.config.js
 │   ├── public/
-│   │   └── silero_vad_legacy.onnx
+│   │   └── (legacy / unused assets, if any)
 │   └── src/
 │       ├── App.css
 │       ├── App.jsx
@@ -33,12 +35,14 @@ echoloop/
 │       │   └── AudioInterface.jsx
 │       ├── hooks/
 │       │   ├── useAudioPlayback.js
-│       │   ├── useAudioRecorder.js
-│       │   ├── useContinuousAudio.js
-│       │   ├── useNativeVAD.js
-│       │   └── useWebSocket.js
+│       │   ├── useWebSocket.js
+│       │   └── legacy/
+│       │       ├── useAudioRecorder.js
+│       │       ├── useContinuousAudio.js
+│       │       └── useNativeVAD.js
 │       └── workers/
-│           └── whisper.worker.js
+│           └── legacy/
+│               └── whisper.worker.js
 │
 ├── server/
 │   ├── package.json
@@ -56,81 +60,102 @@ echoloop/
 │       │   └── piperService.js
 │       └── sockets/
 │           └── socketManager.js
+│
+├── Details.md
+└── README.md (if present)
 ```
+
+> The active path is centered on [client/src/components/AudioInterface.jsx](client/src/components/AudioInterface.jsx). The older Whisper/VAD files are legacy and no longer part of the runtime flow.
 
 ---
 
-## 3. Architecture Diagram
+## 3. Current Architecture Diagram
 
 ```text
-+-----------------------------------------------------------------+
-|                     Client Side (Browser / React)               |
-|                                                                 |
-|  +-----------------+        +--------------------------------+  |
-|  |                 | Audio  |          Web Worker            |  |
-|  |   React UI      | -----> | (Whisper-Tiny via Transformers)|  |
-|  |                 |        | - Local STT Processing         |  |
-|  | - Mic Capture   | Text   | - Runs in background           |  |
-|  | - Audio Playback| <----- |                                |  |
-|  | - Interruption  |        +--------------------------------+  |
-|  |   Manager       |                                            |
-|  +-----------------+                                            |
-|           ^ |                                                   |
-|Audio Stream | | Text (User Input)                               |
-| (Play)      | | & Abort Signals (Interruption)                  |
-+-------------|-|-------------------------------------------------+
-              | |
-       Bidirectional WebSocket Connection (Real-Time)
-              | v
-+-------------|-|-------------------------------------------------+
-|                 Server Side (Node.js)                           |
-|                                                                 |
-|  +-----------------------------------------------------------+  |
-|  |                 WebSocket Connection Manager              |  |
-|  |          (Handles active streams & abort requests)        |  |
-|  +-----------------------------------------------------------+  |
-|           | (Text Stream)                   ^ (Audio Stream)    |
-|           v                                 |                   |
-|  +-------------------+             +-----------------------+    |
-|  |  Gemini API       | Text Stream |      Piper TTS        |    |
-|  |  Integration      | ----------> |  (Local CPU Node)     |    |
-|  |  (LLM Handler)    |             |  - Text to Audio      |    |
-|  +-------------------+             +-----------------------+    |
-|           ^ |                                                   |
-+-----------|-|---------------------------------------------------+
-            | | HTTP/REST or Gemini SDK
-
-            v |
-+-------------------------+
-|                         |
-|    Google Gemini API    |
-|                         |
-+-------------------------+
++---------------------------------------------------------------------+
+|                         Client Side (Browser / React)                |
+|                                                                     |
+|  +---------------------------------------------------------------+  |
+|  |                       AudioInterface UI                       |  |
+|  | - Connect / Disconnect                                        |  |
+|  | - Listening / Thinking / Speaking states                      |  |
+|  | - Live transcript display                                     |  |
+|  | - Audio playback control                                      |  |
+|  +---------------------------------------------------------------+  |
+|                           |                                         |
+|                           | Browser SpeechRecognition             |
+|                           v                                         |
+|  +---------------------------------------------------------------+  |
+|  | Native STT (SpeechRecognition / webkitSpeechRecognition)     |  |
+|  | - continuous mode                                             |  |
+|  | - interim + final transcripts                                  |  |
+|  | - auto restart on end                                         |  |
+|  +---------------------------------------------------------------+  |
+|                           |                                         |
+|                           | user text / control signals             |
+|                           v                                         |
+|         WebSocket Connection (ws://localhost:5000)                 |
+|                           |                                         |
++---------------------------|-----------------------------------------+
+                            |
+                            v
++---------------------------------------------------------------------+
+|                      Server Side (Node.js / Express)                 |
+|                                                                     |
+|  +---------------------------------------------------------------+  |
+|  | WebSocket Manager / API layer                                 |  |
+|  | - accept transcript input                                      |  |
+|  | - route text to Gemini                                        |  |
+|  | - trigger Piper TTS                                           |  |
+|  | - return base64 PCM audio                                     |  |
+|  +---------------------------------------------------------------+  |
+|                           |                                         |
+|                           v                                         |
+|  +---------------------------------------------------------------+  |
+|  | Gemini Service                                                 |  |
+|  | - chat generation                                              |  |
+|  | - response text generation                                     |  |
+|  +---------------------------------------------------------------+  |
+|                           |                                         |
+|                           v                                         |
+|  +---------------------------------------------------------------+  |
+|  | Piper TTS Service                                              |  |
+|  | - synthesize final reply text                                  |  |
+|  | - raw PCM audio output                                         |  |
+|  +---------------------------------------------------------------+  |
+|                           |                                         |
+|                           v                                         |
+|                    base64 PCM audio -> browser playback              |
++---------------------------------------------------------------------+
 ```
 
 ---
 
-## 4. How the System Works
+## 4. End-to-End Flow (Current Active Version)
 
-### End-to-End Flow
+### Voice Turn Flow
 
-1. The user clicks Connect Agent.
-2. The frontend starts the speech-recognition session in the browser.
-3. When the user finishes speaking, the transcript is sent to the backend.
-4. The backend sends the text to Gemini.
-5. Gemini returns a reply.
-6. The backend runs Piper to synthesize the reply into audio.
-7. The frontend receives the base64-encoded PCM audio and plays it.
-8. After playback ends, the assistant returns to the listening state.
+1. The user clicks Connect Agent in the frontend.
+2. The frontend initializes the browser speech recognition session.
+3. The browser keeps listening with continuous recognition and auto-restarts after each end event.
+4. When the user speaks, interim and final transcript text is collected in [client/src/components/AudioInterface.jsx](client/src/components/AudioInterface.jsx).
+5. When silence is detected and the transcript is valid, the app submits the transcript to the backend.
+6. The backend receives the text through the websocket or chat layer and forwards it to Gemini.
+7. Gemini generates the assistant response text.
+8. The backend calls Piper TTS to synthesize the reply into PCM audio.
+9. The browser receives the audio and plays it immediately.
+10. While the AI is speaking, the microphone is paused to avoid echo and conversation overlap.
+11. Once playback finishes, the system returns to the listening state and native recognition resumes.
 
 ### Current Behavior
 
-The current implementation uses:
+The active implementation uses:
 - browser speech recognition for input
-- Gemini for intelligent replies
-- Piper for spoken output
+- Gemini for reasoning and reply generation
+- Piper TTS for output audio
+- a simple listening / speaking / thinking turn state in the frontend
 
-The app is therefore a voice UI around a backend-driven LLM + TTS pipeline.
+This version is intentionally designed to feel like a real voice loop without requiring a custom local ASR model.
 
 ---
 
@@ -140,69 +165,83 @@ The app is therefore a voice UI around a backend-driven LLM + TTS pipeline.
 
 File: [client/src/components/AudioInterface.jsx](client/src/components/AudioInterface.jsx)
 
-This file is the main conversational interface.
+This is the active conversational interface.
 
 It handles:
-- connection state
-- assistant/user speaking states
-- transcript display
-- speech recognition lifecycle
-- backend requests
-- audio playback
+- connection lifecycle
+- listening / speaking / thinking states
+- transcript accumulation and live UI updates
+- silence-triggered submission
+- backend interaction
+- audio playback orchestration
 
 ### Key Frontend Responsibilities
 
-- starts and stops the browser microphone input flow
-- displays live interim transcript text
-- sends final transcripts to the backend endpoint
-- plays Piper-generated audio in the browser
-- updates the UI state between speaking, thinking, and listening
+- starts the browser speech recognition session
+- manages continuous recognition and restart behavior
+- prevents duplicate sends while the AI is speaking or processing
+- filters invalid filler-only transcripts
+- plays returned PCM audio and re-enables listening afterward
 
 ### Frontend State Model
 
-The UI toggles between these states:
+The UI transitions between these states:
 - disconnected
 - speaking
 - thinking
 - listening
 
-These states drive the visual animation and the control of speech recognition.
+These states drive the visual indicators and microphone behavior.
 
-### Frontend Notes
+### Active Native STT Notes
 
-The frontend also contains legacy hooks and workers for more advanced audio processing:
+The active implementation uses the browser Web Speech API directly:
+- `SpeechRecognition` or `webkitSpeechRecognition`
+- `continuous = true`
+- `interimResults = true`
+- `onend` auto restarts the recognizer when appropriate
+
+This is the current production path and is the primary implementation.
+
+### Legacy / Removed Audio Paths
+
+The following files are legacy artifacts from earlier experimentation and are not part of the active runtime flow:
+- [client/src/hooks/useAudioRecorder.js](client/src/hooks/useAudioRecorder.js)
+- [client/src/hooks/useContinuousAudio.js](client/src/hooks/useContinuousAudio.js)
 - [client/src/hooks/useNativeVAD.js](client/src/hooks/useNativeVAD.js)
 - [client/src/workers/whisper.worker.js](client/src/workers/whisper.worker.js)
 
-These are not the primary path in the current build, but they show the earlier direction of the project toward local speech handling.
+These were related to local VAD-driven capture and Whisper transcription, but the current app no longer depends on them.
 
 ---
 
 ## 6. Backend Details
 
-### Express Entry Point
+### Entry Points
 
 File: [server/src/server.js](server/src/server.js)
 
-The server exposes:
-- GET /health for health checks
-- POST /chat for turn processing
+The backend exposes:
+- health checks
+- websocket handling for live conversational flow
+- chat or submission endpoints for text-driven turn processing
 
 ### Backend Responsibilities
 
 - receive user text from the frontend
 - call Gemini for a response
-- synthesize the answer using Piper
-- return audio data to the frontend
+- normalize the reply text
+- run Piper to synthesize speech
+- return audio to the browser for playback
 
 ### Request Flow
 
-When a request arrives at /chat:
-1. the backend reads the incoming text
-2. it calls Gemini
-3. it normalizes the reply text
-4. it generates audio with Piper
-5. it returns the reply plus base64 audio to the browser
+When a transcript is sent to the backend:
+1. the frontend sends the user text
+2. the backend processes the turn
+3. Gemini creates the response text
+4. Piper synthesizes the reply into raw PCM
+5. the browser receives the audio and plays it
 
 ---
 
@@ -210,12 +249,12 @@ When a request arrives at /chat:
 
 ### What the Voice Agent Does
 
-The voice agent acts as a conversational loop:
-- listens to the user
-- transforms speech into text
-- sends the text to Gemini
-- receives a natural language answer
-- speaks that answer back with Piper
+The voice agent operates as a conversational loop:
+- listens to the user through the browser mic
+- converts speech to text using native browser STT
+- sends transcript to Gemini
+- receives a natural-language reply
+- speaks the reply with Piper
 
 ### Current Voice Pipeline
 
@@ -223,58 +262,41 @@ Input:
 - microphone input from the browser
 
 Processing:
-- browser speech recognition captures transcripts
-- backend uses Gemini to produce replies
+- native speech recognition captures transcript
+- backend uses Gemini for the reply
 
 Output:
-- Piper TTS generates speech audio
+- Piper generates speech audio
 - browser playback plays the audio
 
 ### Design Intent
 
-The assistant is built to feel like a lightweight, local voice experience while still using cloud-based language generation.
+The assistant is designed to feel immediate and conversational while using the browser for STT and the backend for intelligence and TTS.
 
 ---
 
-## 8. VAD and Speech Detection
+## 8. Native STT and Auto-Restart Logic
 
 ### Current State
 
-The current voice assistant does not use the older custom VAD path as the main input flow. Instead, it uses the browser’s built-in Web Speech API.
+The app uses the browser’s built-in speech recognition engine as the active input system instead of a local custom VAD or Whisper pipeline.
 
-### Legacy VAD Implementation
+### Why This Was Chosen
 
-File: [client/src/hooks/useNativeVAD.js](client/src/hooks/useNativeVAD.js)
+This approach is more reliable for a prototype because it:
+- avoids custom audio preprocessing complexity
+- keeps the app simpler and easier to maintain
+- reduces dependency on local model files and browser worklets
+- works directly in the browser without a local ASR service
 
-This older hook tries to detect speech by monitoring microphone volume and then sending recorded audio to a later transcription stage. It includes:
-- getUserMedia for microphone access
-- AudioContext and analyser node
-- volume threshold detection
-- silence timer logic
-- MediaRecorder-based buffer capture
+### Important Behavior
 
-### Why It Exists
+The recognizer is configured with:
+- `continuous = true`
+- `interimResults = true`
+- an auto-start loop on `onend`
 
-It was originally designed for a more local-first setup where:
-- speech would be detected in the browser
-- audio chunks would be passed to a Whisper-based pipeline
-
-### Current Reality
-
-The active UI no longer depends on this VAD hook for the main conversation loop. The current flow is simpler and more stable:
-- browser speech recognition controls input
-- backend handles AI response and TTS
-
-### Whisper Worker
-
-File: [client/src/workers/whisper.worker.js](client/src/workers/whisper.worker.js)
-
-This worker is a legacy/transitional component meant to run Whisper locally in the browser using Transformers.js. It supports:
-- model loading
-- transcription jobs
-- progress reporting
-
-It is present in the project but is not the active path in the current UI.
+This means the app can keep listening without requiring manual re-initialization after each spoken turn.
 
 ---
 
@@ -295,21 +317,20 @@ File: [server/src/services/piperService.js](server/src/services/piperService.js)
 
 The service:
 - locates the Piper executable
-- launches Piper with the model path
-- uses the raw-output mode
-- receives synthesized PCM data
-- returns the audio as a buffer for the frontend
+- launches Piper with the selected model
+- captures raw PCM audio output
+- returns the synthesized audio for front-end playback
 
 ### Current Piper Settings
 
 - voice model: en_US-lessac-medium
-- output mode: raw PCM
-- sample rate used by the frontend: 22050
+- output type: raw PCM
+- frontend playback sample rate: matched to the generated audio
 - payload returned to browser: base64-encoded PCM audio
 
 ### Important Note
 
-The current implementation uses a full reply text passed to Piper after normalization. This makes the speech output more reliable than feeding partial or malformed text.
+The current implementation feeds the full reply text after normalization to Piper. This produces cleaner and more stable speech output than partial utterances.
 
 ---
 
@@ -323,22 +344,21 @@ The backend uses the Google GenAI SDK to generate replies.
 
 ### Current Gemini Settings
 
-- model: gemini-3.5-flash (configurable via GEMINI_MODEL)
-- system instruction: concise, conversational, voice-friendly responses
-- temperature: 0.3
-- max output tokens: 260
-- candidate count: 1
+- model: configurable via `GEMINI_MODEL`
+- response style: concise, conversational, voice-friendly
+- temperature: usually kept low and stable for voice UX
+- max output tokens: set to keep replies brief and natural
 
 ### Context Handling
 
-The current implementation keeps a chat session inside the server process using the Gemini chat API. That means:
-- conversation history is preserved across turns during the same server lifetime
-- restarting the server resets the chat context
-- the assistant can stay conversational over multiple turns
+The app currently keeps a live Gemini chat session in the server process. That means:
+- conversation continuity is preserved during a single server session
+- a server restart resets the chat context
+- the assistant behaves conversationally across multiple user turns while it stays running
 
 ### Important Limitation
 
-The current flow does not persist chat history across server restarts or separate deployments. If long-term memory is required, a durable store or explicit message history storage would be needed.
+The current flow does not persist conversation memory across restarts or deployments. For durable memory, a database or external session store would be needed.
 
 ---
 
@@ -346,52 +366,37 @@ The current flow does not persist chat history across server restarts or separat
 
 ### Current Chat Endpoint
 
-The main endpoint is POST /chat.
-
-Request body:
-```json
-{
-  "text": "What is the weather like?"
-}
-```
-
-Response body:
-```json
-{
-  "reply": "Here is the answer",
-  "audioBase64": "...",
-  "sampleRate": 22050
-}
-```
+The app primarily uses a websocket-driven turn flow, with the frontend sending transcript and receiving response audio state updates.
 
 ### Current Context Strategy
 
-The app currently uses:
-- the Gemini chat session for turn-by-turn continuity
-- a lightweight frontend transcript list for visible conversation history
+The app currently relies on:
+- browser transcript tracking for the live conversation screen
+- server-side Gemini session continuity for follow-up responses
+- per-turn UI state transitions for speaking, thinking, and listening
 
 ### What Is Stored
 
-- the user’s latest transcript is appended to the frontend message list
-- the assistant reply is appended to the same list
-- the Gemini backend maintains memory in the live chat session
+- current frontend transcript buffers
+- visible message list in the UI
+- Gemini runtime session context during a live server instance
 
 ### What Is Not Stored Persistently
 
-- no database-backed conversation history
-- no durable memory across server restarts
-- no long-term user profile state
+- no database-backed history
+- no long-term personal memory
+- no durable context across server restarts
 
 ---
 
 ## 12. Environment Variables
 
 Required:
-- GEMINI_API_KEY
+- `GEMINI_API_KEY`
 
 Optional:
-- GEMINI_MODEL
-- PORT
+- `GEMINI_MODEL`
+- `PORT`
 
 Example:
 ```env
@@ -429,21 +434,34 @@ npm run dev
 
 ## 14. Current Architecture Summary
 
-The project is currently a lightweight voice assistant stack built around:
-- browser-based microphone capture
-- backend-driven Gemini reasoning
-- Piper-based speech synthesis
-- simple conversational turn handling
+The project is now a clean voice assistant stack built around:
+- browser-native speech recognition for input capture
+- backend-driven Gemini reasoning for reply generation
+- Piper-based TTS for spoken output
+- simple conversational turn handling and listening control
 
-It is a strong foundation for a local-first voice app, but it still depends on the browser for input capture and the backend for intelligence and speech output.
+The older Whisper and custom VAD workflows are no longer part of the active runtime architecture.
 
 ---
 
 ## 15. Recommended Next Improvements
 
 Possible next steps:
-- add a more robust turn-taking state machine
-- replace browser speech recognition with a more controllable local ASR option
-- add persistent conversation memory
-- add retry/error handling for Piper and Gemini
-- add a better latency pipeline with streaming audio playback
+- add a more explicit turn-taking state machine for edge cases
+- add graceful retry handling around Gemini and Piper
+- improve transcript cleanup and submission validation
+- add persistent memory for long-term conversation context
+- add streaming or lower-latency playback controls
+- add browser compatibility checks for speech recognition support
+
+---
+
+## 16. Legacy Implementation Notes
+
+The following concepts were part of an earlier prototype direction but are no longer used in the active app:
+- local Whisper transcription in the browser
+- custom microphone volume / VAD detection
+- audio worklet processing for live audio chunks
+- browser-side local_model transcription pipeline
+
+These legacy paths were superseded by the simpler and more stable native STT + backend Gemini + Piper architecture.
