@@ -15,11 +15,6 @@ const ScrollbarStyles = () => (
   </style>
 );
 
-const getSpeechRecognition = () => {
-  if (typeof window === 'undefined') return null;
-  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
-};
-
 const isValidUtterance = (text) => {
   const cleanText = text.toLowerCase().replace(/[.,!?]/g, '').trim();
   const fillers = ['um', 'umm', 'uh', 'uhh', 'ah', 'ahh', 'like', 'so', 'aaa'];
@@ -52,10 +47,7 @@ export default function AudioInterface() {
   const isAiSpeakingRef = useRef(false);
   const isProcessingTurnRef = useRef(false); 
 
-  // Dual-Pipeline Refs
-  const workerRef = useRef(null); // Main STT (Whisper)
-  const visualRecognitionRef = useRef(null); // UI-Only STT (Browser)
-  const visualTextRef = useRef(''); // Helps accumulate visual text if browser STT restarts
+  const workerRef = useRef(null);
 
   const { playPCMChunk, stopPlayback, initAudioContext, getAudioClock } = useAudioPlayback();
 
@@ -87,25 +79,7 @@ export default function AudioInterface() {
     setStatusText('Hearing you...');
   }, []);
 
-  // 1. Initialize Whisper (VAD hook handles recording the audio)
   const { micState, startVAD, stopVAD } = useContinuousAudio(workerRef, handleSpeechStart);
-
-  // Wrappers to control both STT pipelines together
-  const startListening = useCallback(() => {
-    visualTextRef.current = '';
-    setLiveTranscript('');
-    startVAD(); // Start recording for Whisper
-    if (visualRecognitionRef.current) {
-      try { visualRecognitionRef.current.start(); } catch (err) {}
-    }
-  }, [startVAD]);
-
-  const stopListening = useCallback(() => {
-    stopVAD(); // Stop recording for Whisper
-    if (visualRecognitionRef.current) {
-      try { visualRecognitionRef.current.stop(); } catch (err) {}
-    }
-  }, [stopVAD]);
 
   const handleAudioChunk = useCallback((chunk) => {
     if (isFirstChunkRef.current) {
@@ -121,9 +95,7 @@ export default function AudioInterface() {
     }
 
     isAiSpeakingRef.current = true;
-    
-    // Shut off both mics while AI speaks to prevent feedback
-    stopListening();
+    stopVAD(); // AI bolte waqt mic band rakhein taaki echo na ho
 
     setAgentState('speaking');
     setUserSpeaking(false);
@@ -145,14 +117,13 @@ export default function AudioInterface() {
         setAgentState('listening');
         setStatusText('Listening');
         setUserSpeaking(false);
-        startListening(); // Re-enable both mics when AI is done
+        startVAD(); // AI bol chuka, ab dubara sunna shuru karein
       }
     }, timeUntilEndMs + 300); 
-  }, [playPCMChunk, getAudioClock, stopListening, startListening]);
+  }, [playPCMChunk, getAudioClock, stopVAD, startVAD]);
 
   const { sendTextMessage, sendAbortSignal } = useWebSocket('ws://localhost:5000', handleAudioChunk, handleTextChunk);
 
-  // This is ONLY called when Whisper finishes generating text
   const sendToBackend = useCallback((text) => {
     const textToSend = text.trim();
     if (!textToSend) return; 
@@ -160,17 +131,15 @@ export default function AudioInterface() {
     if (isProcessingTurnRef.current) return; 
     isProcessingTurnRef.current = true; 
 
-    stopListening(); // Stop everything while we process
+    stopVAD();
 
     turnMetricsRef.current.tSpeechEnd = performance.now();
     turnMetricsRef.current.tSent = performance.now();
 
     initAudioContext(); 
     
-    // Overwrite the messy visual transcript with the perfect Whisper text
     setMessages((prev) => [...prev, { id: `${Date.now()}-user`, sender: 'User', text: textToSend }]);
-    setLiveTranscript(''); 
-    visualTextRef.current = '';
+    setLiveTranscript('');
     
     setUserSpeaking(false);
     setAgentState('thinking');
@@ -189,19 +158,17 @@ export default function AudioInterface() {
         isProcessingTurnRef.current = false;
         setAgentState('listening');
         setStatusText('Listening');
-        startListening();
+        startVAD();
       }
     }, 15000);
 
-  }, [initAudioContext, sendTextMessage, stopListening, startListening]);
+  }, [initAudioContext, sendTextMessage, stopVAD, startVAD]);
 
   const sendToBackendRef = useRef(sendToBackend);
   useEffect(() => { sendToBackendRef.current = sendToBackend; }, [sendToBackend]);
 
+  // Local Whisper Worker Setup
   useEffect(() => {
-    // ==========================================
-    // PIPELINE 1: Whisper Web Worker (The Truth)
-    // ==========================================
     workerRef.current = new Worker(new URL('../workers/whisper.worker.js', import.meta.url), { type: 'module' });
 
     workerRef.current.onmessage = (event) => {
@@ -210,19 +177,19 @@ export default function AudioInterface() {
       if (status === 'ready') {
         setStatusText('Ready');
       } else if (status === 'processing') {
-        setLiveTranscript('Finalizing text...'); 
+        setLiveTranscript(data); // "Transcribing..." status UI par dikhane ke liye
       } else if (status === 'complete') {
         const transcript = data.trim();
+        setLiveTranscript(transcript); // Final text UI par show hoga
         
         if (isValidUtterance(transcript) && !isProcessingTurnRef.current) {
-          console.log('[client] Whisper final text ready, sending to backend:', transcript);
-          sendToBackendRef.current(transcript); // Trigger the swap and send
+          console.log('[client] valid Whisper transcript received:', transcript);
+          sendToBackendRef.current(transcript);
         } else {
-          console.log('[client] Ignored empty/filler Whisper transcript.');
+          console.log('[client] Ignored Whisper transcript:', transcript);
           setLiveTranscript('');
-          visualTextRef.current = '';
           if (isConnectedRef.current && !isAiSpeakingRef.current) {
-            startListening(); // Resume if it was just background noise
+            startVAD();
           }
         }
       } else if (status === 'error') {
@@ -233,61 +200,10 @@ export default function AudioInterface() {
 
     workerRef.current.postMessage({ type: 'LOAD' });
 
-    // ==========================================
-    // PIPELINE 2: Browser STT (Visual Illusion)
-    // ==========================================
-    const RecognitionCtor = getSpeechRecognition();
-    if (RecognitionCtor) {
-      const recognition = new RecognitionCtor();
-      recognition.lang = 'en-US';
-      recognition.continuous = true;
-      recognition.interimResults = true; 
-      recognition.maxAlternatives = 1;
-
-      recognition.onresult = (event) => {
-        if (isAiSpeakingRef.current || isProcessingTurnRef.current) return; 
-
-        let interim = '';
-        let final = '';
-
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          if (event.results[i].isFinal) {
-            final += event.results[i][0].transcript + ' ';
-          } else {
-            interim += event.results[i][0].transcript + ' ';
-          }
-        }
-
-        // Add finalized chunks to the visual reference buffer
-        visualTextRef.current += final;
-        
-        // Show the combined text on UI immediately
-        const displayText = (visualTextRef.current + interim).trim();
-        if (displayText) {
-          setLiveTranscript(displayText);
-          setUserSpeaking(true);
-        }
-      };
-
-      recognition.onerror = () => {}; // Fail silently, Whisper is the real boss anyway
-
-      // If browser cuts out after 10-15s, instantly restart it so the UI doesn't freeze
-      recognition.onend = () => {
-        if (isConnectedRef.current && !isAiSpeakingRef.current && !isProcessingTurnRef.current) {
-          try { recognition.start(); } catch (err) {}
-        }
-      };
-
-      visualRecognitionRef.current = recognition;
-    }
-
     return () => {
       workerRef.current.terminate();
-      if (visualRecognitionRef.current) {
-        try { visualRecognitionRef.current.stop(); } catch (err) {}
-      }
     };
-  }, [startListening]);
+  }, [startVAD]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -296,28 +212,27 @@ export default function AudioInterface() {
   useEffect(() => {
     isConnectedRef.current = isConnected;
     if (!isConnected) {
-      stopListening();
+      stopVAD();
       stopPlayback(); 
     }
-  }, [isConnected, stopPlayback, stopListening]);
+  }, [isConnected, stopPlayback, stopVAD]);
 
   useEffect(() => {
     return () => {
       clearTurnPauseTimer();
-      stopListening();
+      stopVAD();
       stopPlayback();
     };
-  }, [stopPlayback, clearTurnPauseTimer, stopListening]);
+  }, [stopPlayback, clearTurnPauseTimer, stopVAD]);
 
   const toggleConnection = () => {
     if (isConnected) {
       clearTurnPauseTimer();
-      stopListening();
+      stopVAD();
       setIsConnected(false);
       isProcessingTurnRef.current = false; 
       setMessages([]);
       setLiveTranscript('');
-      visualTextRef.current = '';
       setUserSpeaking(false);
       setAgentState('disconnected');
       setStatusText('Ready');
@@ -335,7 +250,7 @@ export default function AudioInterface() {
     setTimeout(() => {
       setAgentState('listening');
       setStatusText('Listening');
-      startListening(); // Turn on both pipelines
+      startVAD();
     }, 1000);
   };
 
@@ -399,7 +314,7 @@ export default function AudioInterface() {
 
           <div className="glass-scroll flex-1 overflow-y-auto pr-4 flex flex-col gap-6">
             {liveTranscript ? (
-              <div className="rounded-2xl border border-amber-500/20 bg-amber-900/20 p-4 text-sm text-amber-50 transition-all">
+              <div className="rounded-2xl border border-amber-500/20 bg-amber-900/20 p-4 text-sm text-amber-50">
                 {liveTranscript}
               </div>
             ) : null}
